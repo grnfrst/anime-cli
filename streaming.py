@@ -1,3 +1,4 @@
+
 """Generic loader for the <streaming_apis> section of settings.xml.
 
 No API names are hardcoded: every <api> block is read from the XML, and the
@@ -11,13 +12,23 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from urllib.parse import parse_qsl
 
 import requests
 
-from config import ensure_settings
+from config import ensure_settings, get_nested_value
+
+_local = threading.local()
+
+
+def say(*args):
+    """print(), but silent in a background thread so it does not draw over mpv."""
+    if not getattr(_local, "quiet", False):
+        print(*args)
+
 
 REQUIRED = {
     "rest": ["name", "url", "search_path", "extract_path"],
@@ -130,7 +141,7 @@ def ensure_server(api):
         cmd = shlex.split(api["start_command"], posix=(os.name != "nt"))
     else:
         cmd = [sys.executable, "-m", "uvicorn", "api:app"]
-    print(f"Starting {api['name']} ...")
+    say(f"Starting {api['name']} ...")
     _started.append(subprocess.Popen(cmd, cwd=start_dir, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL))
     for _ in range(20):  # wait up to 20 seconds
@@ -184,7 +195,30 @@ def rest_search(api, query):
     r.raise_for_status()
     items = get_path(r.json(), api.get("results_path", "results"))
     id_f, title_f = api.get("id_field", "id"), api.get("title_field", "title")
-    return [{"id": i.get(id_f), "title": pick_title(i.get(title_f, ""))} for i in items]
+    out = []
+    for i in items:
+        def field(tag, default):
+            return get_nested_value(i, api.get(tag, default))
+        out.append({
+            "id": i.get(id_f),
+            "title": pick_title(i.get(title_f, "")),
+            "format": field("format_field", "format"),
+            "year": field("year_field", "seasonYear"),
+            "status": field("status_field", "status"),
+            "episodes": episode_count(field("episodes_field", "episodes"),
+                                      field("airing_field", "nextAiringEpisode.episode")),
+        })
+    return out
+
+
+def episode_count(total, next_airing):
+    """How many episodes can be watched: the total, or only the aired ones if the show is still running."""
+    try:
+        if next_airing:
+            return int(next_airing) - 1 or None   # the next one is not out yet
+        return int(total) if total else None
+    except (TypeError, ValueError):
+        return None
 
 
 def read_subtitles(api, container):
@@ -246,13 +280,13 @@ def get_stream_any_provider(api, anime_id, episode, preferred="sub"):
             try:
                 streams = rest_streams(trial, anime_id, episode, audio)
             except Exception as e:
-                print(f"[{api['name']}] {provider or 'default'} {audio}: {short_error(e)}")
+                say(f"[{api['name']}] {provider or 'default'} {audio}: {short_error(e)}")
                 continue
             if streams:
                 if audio != preferred:
-                    print(f"No {preferred} found on any provider, showing {audio} instead.")
+                    say(f"No {preferred} found on any provider, showing {audio} instead.")
                 if provider:
-                    print(f"Using provider: {provider}")
+                    say(f"Using provider: {provider}")
                 return audio, streams
     return None, []
 
@@ -346,12 +380,12 @@ def watch(apis, query, episode=1, audio=None):
         try:
             if api["type"] == "rest":
                 if not ensure_server(api):
-                    print(f"[{name}] is not running. Start it, or add <start_dir> in "
+                    say(f"[{name}] is not running. Start it, or add <start_dir> in "
                           "settings.xml so it starts automatically.")
                     continue
                 results = search(api, query)
                 if not results:
-                    print(f"[{name}] no results for '{query}'")
+                    say(f"[{name}] no results for '{query}'")
                     continue
                 top = results[0]
                 details = get_details(api, top["id"]) if api.get("info_path") else None
@@ -359,7 +393,7 @@ def watch(apis, query, episode=1, audio=None):
                 title = top["title"]
             elif api["type"] in ("node-library", "python-library"):
                 if api["type"] == "python-library":
-                    print(f"[{name}] movies only - the episode number is ignored")
+                    say(f"[{name}] movies only - the episode number is ignored")
                 streams = get_streams(api, query, episode)
                 details, title, got_audio = None, query, None
             else:
@@ -367,10 +401,120 @@ def watch(apis, query, episode=1, audio=None):
             if streams:
                 return {"source": name, "title": title, "details": details,
                         "streams": streams, "audio": got_audio}
-            print(f"[{name}] found the title but no streams for episode {episode}")
+            say(f"[{name}] found the title but no streams for episode {episode}")
         except Exception as e:
-            print(f"[{name}] failed: {short_error(e)}")
+            say(f"[{name}] failed: {short_error(e)}")
     return None
+
+def search_titles(apis, query):
+    """List the titles that match query, from the first source that can search.
+
+    Every title is a dict with "api", "id", "title", "query" and, when the source says so,
+    "format", "year" and "episodes". Sources that only work by name (JustalK) get the typed name.
+    """
+    for api in apis:
+        name = api["name"]
+        try:
+            if api["type"] == "rest":
+                if not ensure_server(api):
+                    say(f"[{name}] is not running. Start it, or add <start_dir> in "
+                        "settings.xml so it starts automatically.")
+                    continue
+                results = rest_search(api, query)
+            elif api["type"] == "python-library":
+                results = python_search(api, query)
+            else:
+                continue
+        except Exception as e:
+            say(f"[{name}] failed: {short_error(e)}")
+            continue
+        if results:
+            return [dict(r, api=api, query=query) for r in results]
+        say(f"[{name}] no results for '{query}'")
+    for api in apis:                                  # nobody could list titles: try the typed name
+        if api["type"] == "node-library":
+            return [{"api": api, "id": query, "title": query, "query": query}]
+    return []
+
+
+def get_episode(item, episode, audio="sub"):
+    """Find streams for one episode of a title from search_titles(). Returns None if there are none."""
+    api = item["api"]
+    name = api["name"]
+    got_audio = None
+    try:
+        if api["type"] == "rest":
+            if not ensure_server(api):
+                say(f"[{name}] is not running. Start it, or add <start_dir> in settings.xml.")
+                return None
+            got_audio, streams = get_stream_any_provider(api, item["id"], episode, audio or "sub")
+        elif api["type"] == "python-library":
+            streams = python_movie_stream(api, item["query"], item["id"])   # movies only
+        else:
+            streams = node_streams(api, item["title"], episode)
+    except Exception as e:
+        say(f"[{name}] failed: {short_error(e)}")
+        return None
+    if not streams:
+        say(f"[{name}] no streams for episode {episode}")
+        return None
+    return {"source": name, "title": item["title"], "streams": streams, "audio": got_audio}
+
+
+def refresh_count(item):
+    """Ask the source again how many episodes a title has (a running show gets new ones)."""
+    try:
+        for r in rest_search(item["api"], item["query"]):
+            if str(r["id"]) == str(item["id"]):
+                item["episodes"] = r["episodes"]
+                break
+    except Exception:
+        pass            # keep the old number
+    return item
+
+
+PLAYABLE = {"hls", "mp4", "dash", "video", "m3u8"}
+
+
+def link_alive(stream):
+    """True if a stream link still answers. Used before playing a link that was fetched earlier."""
+    if stream.get("type") not in PLAYABLE:
+        return True
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if stream.get("referer"):
+        headers["Referer"] = stream["referer"]
+    try:
+        with requests.get(stream["url"], headers=headers, stream=True, timeout=5) as r:
+            return r.status_code < 400
+    except requests.RequestException:
+        return False
+
+
+class Prefetch:
+    """Fetch an episode in a background thread, for example while mpv plays the one before it."""
+
+    def __init__(self, item, episode, audio):
+        self.episode = episode
+        self.found = None
+        self._item, self._audio = item, audio
+        self._thread = threading.Thread(target=self._run, daemon=True)   # daemon: never blocks exit
+        self._thread.start()
+
+    def _run(self):
+        _local.quiet = True
+        try:
+            self.found = get_episode(self._item, self.episode, self._audio)
+        except Exception:
+            self.found = None
+
+    def running(self):
+        return self._thread.is_alive()
+
+    def result(self, wait=30):
+        """The episode once it is ready (waits up to `wait` seconds), or None."""
+        self._thread.join(wait)
+        return self.found
+
 
 def try_each(apis, func, *args):
     """Run func(api, *args) on every API; a failing one is reported, not fatal."""

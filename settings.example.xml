@@ -3,6 +3,7 @@
     <fullscreen>true</fullscreen>
     <subtitle_language>ru,en</subtitle_language>
     <default_audio>sub</default_audio>
+    <prefetch>true</prefetch>
     </preferences>
     <apis>
         <api>

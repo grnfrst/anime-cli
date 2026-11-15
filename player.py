@@ -9,8 +9,10 @@ import time
 
 from config import (import_apis_from_file, save_streaming_api, set_streaming_api_value,
                     get_preference)
-from streaming import (load_streaming_apis, watch, search, get_streams,
-                       ensure_server, check_sources, short_error)
+from watchlist import load_list, save_progress, remove_entry
+from streaming import (load_streaming_apis, search, get_streams,
+                       ensure_server, check_sources, short_error, PLAYABLE,
+                       search_titles, get_episode, refresh_count, link_alive, Prefetch)
 
 KUHI_REPO = "https://github.com/aryaniiil/kuhi-anime-api"
 # Kuhi is downloaded into a "kuhi" folder next to this file
@@ -21,8 +23,6 @@ UPDATE_EVERY_DAYS = 7
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
-# Stream types mpv can play directly. Others (embed, page) are web pages.
-PLAYABLE = {"hls", "mp4", "dash", "video", "m3u8"}
 
 
 def install_hint(program):
@@ -107,9 +107,6 @@ def play(stream):
     for lang in langs:
         codes += sorted(c for c in LANG_NAMES.get(lang, {lang}) if len(c) <= 3)
     cmd.append("--slang=" + ",".join(codes))
-    cmd = [mpv, stream["url"]]
-    if get_preference("fullscreen", "true").lower() == "true":
-        cmd.append("--fullscreen")
     subprocess.run(cmd)
 
 
@@ -138,60 +135,220 @@ def ask(prompt, default=""):
     return input(f"{prompt}{shown}: ").strip() or default
 
 
-def watch_flow():
-    apis = load_streaming_apis()
-    if not apis:
-        print("No streaming sources are enabled in settings.xml.")
-        return
-    query = input("Anime: ").strip()
-    if not query:
-        return
-    ep = input("Episode (Enter for 1): ").strip() or "1"
-    if not ep.isdigit():
-        print("Episode must be a number.")
-        return
-    episode = int(ep)
+def describe(item):
+    """One line about a title, like: Name  (TV, 2016, 10 episodes)"""
+    bits = [str(item["format"]).replace("_", " ")] if item.get("format") else []
+    if item.get("year"):
+        bits.append(str(item["year"]))
+    if item.get("episodes"):
+        bits.append(f"{item['episodes']} episode{'s' if item['episodes'] != 1 else ''}")
+    return item["title"] + (f"  ({', '.join(bits)})" if bits else "")
 
-    default_audio = get_preference("default_audio", "sub")[:1].lower()
-    answer = ask("Audio: (s)ub or (d)ub", default_audio if default_audio in "sd" else "s").lower()
-    audio = "dub" if answer.startswith("d") else "sub"
 
-    found = watch(apis, query, episode, audio)
-    if not found:
-        print("No streams found. Use option 4 in the menu to check your sources.")
-        return
+def pick_item(choices):
+    """Show the titles that matched the search and let the user choose one."""
+    if len(choices) == 1:
+        return choices[0]
+    print()
+    for i, item in enumerate(choices, start=1):
+        print(f"{i}. {describe(item)}")
+    n = input("Pick a number (Enter for 1, q to cancel): ").strip().lower() or "1"
+    if n == "q":
+        return None
+    if not (n.isdigit() and 1 <= int(n) <= len(choices)):
+        print("Invalid choice.")
+        return None
+    return choices[int(n) - 1]
 
-    audio = found.get("audio") or audio   # what was really found (may be sub after a dub fallback)
-    print(f"\n{found['title']} (from {found['source']})")
-    for key, value in (found["details"] or {}).items():
-        print(f"  {key}: {value}")
 
-    streams = found["streams"]
+def pick_episode(item, default=1):
+    """Show which episodes exist and let the user choose one. Returns the number, or None."""
+    total = item.get("episodes")
+    if item.get("format") == "MOVIE" or total == 1 or item["api"]["type"] == "python-library":
+        return 1
+    if total and total <= 60:
+        print(f"\nEpisodes of {item['title']}:")
+        numbers = [f"{n:>3}" for n in range(1, total + 1)]
+        for i in range(0, len(numbers), 10):
+            print(" ".join(numbers[i:i + 10]))
+    elif total:
+        print(f"\n{item['title']} has {total} episodes (1-{total}).")
+    ep = ask("Episode", str(default))
+    if not ep.isdigit() or int(ep) < 1 or (total and int(ep) > total):
+        print("Choose an episode number" + (f" from 1 to {total}." if total else "."))
+        return None
+    return int(ep)
+
+
+def pick_stream(streams, ask_user=True):
+    """Return the stream to use. The default is the first one mpv can play directly."""
+    default = next((i for i, s in enumerate(streams, start=1) if s["type"] in PLAYABLE), 1)
+    if not ask_user:
+        return streams[default - 1]
     print()
     for i, s in enumerate(streams, start=1):
         note = "" if s["type"] in PLAYABLE else "   (web page, may not play)"
         print(f"{i}. [{s['type']}] {s['url']}{note}")
-
-    # Default choice: the first stream mpv can play directly
-    default = next((i for i, s in enumerate(streams, start=1) if s["type"] in PLAYABLE), 1)
     n = input(f"Pick a stream number (Enter for {default}): ").strip() or str(default)
     if not (n.isdigit() and 1 <= int(n) <= len(streams)):
         print("Invalid choice.")
-        return
-    stream = streams[int(n) - 1]
+        return None
+    return streams[int(n) - 1]
 
-    action = input("(w)atch or (d)ownload? ").strip().lower()
-    if action == "d":
-        download(stream, found["title"], episode)
-    else:
-        langs = preferred_languages()
-        subs = pick_subtitles(stream.get("subtitles") or [], langs)
-        if subs:
-            print("Subtitles: " + ", ".join(s["label"] or s["lang"] for s in subs))
-        elif audio == "sub":
-            print(f"No {' or '.join(langs)} subtitle files from this source. "
-                  "The video may have them built in: press j in mpv to switch.")
-        play(stream)
+
+def play_with_subtitles(stream, audio):
+    langs = preferred_languages()
+    subs = pick_subtitles(stream.get("subtitles") or [], langs)
+    if subs:
+        print("Subtitles: " + ", ".join(s["label"] or s["lang"] for s in subs))
+    elif audio == "sub":
+        print(f"No {' or '.join(langs)} subtitle files from this source. "
+              "The video may have them built in: press j in mpv to switch.")
+    play(stream)
+
+
+def watch_flow(item=None, episode=1, audio=None):
+    """Pick a title and an episode, play it, then offer the next one.
+    Continue (my list) passes `item` so the questions are skipped."""
+    apis = load_streaming_apis()
+    if not apis:
+        print("No streaming sources are enabled in settings.xml.")
+        return
+    interactive = item is None
+    if interactive:
+        query = input("Anime: ").strip()
+        if not query:
+            return
+        print("Searching ...")
+        choices = search_titles(apis, query)
+        if not choices:
+            print("No results. Use option 4 in the menu to check your sources.")
+            return
+        item = pick_item(choices)
+        if item is None:
+            return
+        episode = pick_episode(item)
+        if episode is None:
+            return
+    if audio is None:
+        default_audio = get_preference("default_audio", "sub")[:1].lower()
+        answer = ask("Audio: (s)ub or (d)ub", default_audio if default_audio in "sd" else "s").lower()
+        audio = "dub" if answer.startswith("d") else "sub"
+    prefetch_on = get_preference("prefetch", "true").lower() == "true"
+    title = item["title"]
+    prefetch = None
+
+    while True:
+        # Use the episode that was fetched while the last one played, if its link still works
+        if prefetch and prefetch.episode == episode and prefetch.running():
+            print("Getting the next episode ...")
+        found = prefetch.result() if prefetch and prefetch.episode == episode else None
+        prefetch = None
+        if found:
+            stream = pick_stream(found["streams"], False)
+            if not link_alive(stream):
+                print("The link fetched earlier has expired, getting a new one ...")
+                found = None
+        fetched_now = found is None
+        if fetched_now:
+            found = get_episode(item, episode, audio)
+            if not found:
+                print("No streams found. Use option 4 in the menu to check your sources.")
+                return
+        print(f"\n{title} (from {found['source']}), episode {episode}")
+        if fetched_now:
+            stream = pick_stream(found["streams"], interactive)
+            if stream is None:
+                return
+        if interactive and input("(w)atch or (d)ownload? ").strip().lower() == "d":
+            download(stream, title, episode)
+            return
+        interactive = False
+
+        total = item.get("episodes")
+        if prefetch_on and not (total and episode >= total):
+            prefetch = Prefetch(item, episode + 1, audio)    # fetch the next one while mpv plays
+        play_with_subtitles(stream, found.get("audio") or audio)
+
+        saved = title in load_list()
+        if saved:                                            # already on my list: keep progress up to date
+            save_progress(item, episode, audio)
+        has_next = not (total and episode >= total)
+        while True:
+            options = ((f"(n)ext episode ({episode + 1}), " if has_next else "") + "(r)eplay, "
+                       + ("" if saved else "(s)ave to my list, ") + "(q)uit")
+            choice = ask(options, "n" if has_next else "q").lower()[:1]
+            if choice == "s" and not saved:
+                save_progress(item, episode, audio)
+                saved = True
+                print(f"Saved: {title}, episode {episode}")
+            elif choice == "n" and has_next:
+                episode += 1
+                break
+            elif choice == "r":
+                break
+            elif choice == "q":
+                return
+            else:
+                print("Invalid choice.")
+
+
+def pick_saved_episode(item, last):
+    """Ask which episode to watch for a saved anime: the next one, the saved one again, or a number.
+    Returns the episode number, or None to go back to the list."""
+    total = item.get("episodes")
+    has_next = not (total and last >= total)
+    while True:
+        options = ((f"(n)ext episode ({last + 1}), " if has_next else "")
+                   + f"(r)ewatch episode {last}, (b)ack, or type a number")
+        answer = ask(options, "n" if has_next else "r").lower()
+        if answer == "b":
+            return None
+        if answer == "r":
+            return last
+        if answer == "n" and has_next:
+            return last + 1
+        if answer == "n":
+            print("That was the last episode.")
+        elif answer.isdigit() and int(answer) >= 1 and not (total and int(answer) > total):
+            return int(answer)
+        else:
+            print("Choose n, r, b or an episode number" + (f" from 1 to {total}." if total else "."))
+
+
+def continue_flow():
+    """Pick an anime from my list, then choose which episode to watch."""
+    while True:
+        items = load_list()
+        if not items:
+            print("Your list is empty. Watch something and press s at the end of an episode to save it.")
+            return
+        names = list(items)
+        for i, name in enumerate(names, start=1):
+            e = items[name]
+            print(f"{i}. {name}  (last watched: episode {e['episode']}, {e['audio']})")
+        choice = input("Pick a number, or d + number to remove it (Enter to go back): ").strip().lower()
+        remove = choice.startswith("d")
+        number = choice[1:] if remove else choice
+        if not (number.isdigit() and 1 <= int(number) <= len(names)):
+            return
+        name = names[int(number) - 1]
+        if remove:
+            remove_entry(name)
+            print(f"Removed {name}.")
+            continue                                    # show the list again
+        entry = items[name]
+        api = next((a for a in load_streaming_apis() if a["name"] == entry.get("api")), None)
+        if api is None:
+            print(f"{entry.get('api')} is not enabled in settings.xml, so '{name}' cannot be continued.")
+            continue
+        item = refresh_count({"api": api, "id": entry["id"], "title": name,
+                              "query": entry.get("query", name), "episodes": entry.get("episodes")})
+        episode = pick_saved_episode(item, entry["episode"])
+        if episode is None:                             # (b)ack: show the list again
+            continue
+        watch_flow(item, episode, entry["audio"])
+        return
 
 
 # Lets the user type in their own streaming API, tests it, then saves it to settings.xml
@@ -344,6 +501,7 @@ def main():
         print("4. Check my sources")
         print("5. Install Kuhi (one time)")
         print("6. Update tools")
+        print("c. Continue watching (my list)")
         print("q. Quit")
         choice = input("Choose: ").strip().lower()
         if choice == "1":
@@ -358,6 +516,8 @@ def main():
             install_kuhi()
         elif choice == "6":
             update_flow()
+        elif choice == "c":
+            continue_flow()
         elif choice == "q":
             break
         else:
